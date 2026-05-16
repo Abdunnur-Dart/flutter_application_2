@@ -42,13 +42,35 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
   String _moonPhase = '';
   bool _isLoading = true;
   String _errorMessage = '';
+  String _apiSource = '';
   Timer? _timer;
+  bool _isRefreshing = false;
+
+  // Список альтернативных API для атомного времени
+  final List<Map<String, String>> _apis = [
+    {
+      'name': 'WorldTimeAPI',
+      'url': 'http://worldtimeapi.org/api/timezone/Etc/UTC',
+      'parser': 'utc_datetime'
+    },
+    {
+      'name': 'TimeAPI',
+      'url': 'https://timeapi.io/api/Time/current/zone?timeZone=UTC',
+      'parser': 'dateTime'
+    },
+    {
+      'name': 'TimeZoneDB',
+      'url': 'http://api.timezonedb.com/v2.1/get-time-zone?key=YOUR_API_KEY&format=json&by=zone&zone=UTC',
+      'parser': 'formatted',
+      'note': 'Requires API key'
+    }
+  ];
 
   @override
   void initState() {
     super.initState();
     _loadTimezone();
-    _fetchAtomicTime();
+    _fetchAtomicTimeWithFallback();
     _startLocalTimer();
   }
 
@@ -79,24 +101,80 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _timezone = 'Unknown';
+          _timezone = 'UTC';
         });
       }
     }
   }
 
-  Future<void> _fetchAtomicTime() async {
-    if (mounted) {
+  Future<void> _fetchAtomicTimeWithFallback() async {
+    if (mounted && !_isRefreshing) {
       setState(() {
         _isLoading = true;
         _errorMessage = '';
+        _isRefreshing = true;
       });
     }
 
+    // Пробуем получить время через WorldTimeAPI (самый надежный)
+    bool success = await _fetchFromWorldTimeAPI();
+    
+    if (!success) {
+      // Пробуем второй API
+      success = await _fetchFromTimeAPI();
+    }
+    
+    if (!success) {
+      // Если все API не работают, используем системное время
+      if (mounted) {
+        setState(() {
+          _errorMessage = 'Using system UTC time (offline mode)';
+          _atomicTime = DateTime.now().toUtc();
+          _calculateDayOfYear(_atomicTime!);
+          _calculateMoonPhase(_atomicTime!);
+        });
+      }
+    }
+    
+    if (mounted) {
+      setState(() {
+        _isLoading = false;
+        _isRefreshing = false;
+      });
+    }
+  }
+
+  Future<bool> _fetchFromWorldTimeAPI() async {
+    try {
+      final response = await http.get(
+        Uri.parse('http://worldtimeapi.org/api/timezone/Etc/UTC'),
+      ).timeout(const Duration(seconds: 10));
+
+      if (response.statusCode == 200 && mounted) {
+        final data = json.decode(response.body);
+        final dateTimeStr = data['utc_datetime'];
+        _atomicTime = DateTime.parse(dateTimeStr);
+        
+        _calculateDayOfYear(_atomicTime!);
+        _calculateMoonPhase(_atomicTime!);
+        
+        setState(() {
+          _apiSource = 'WorldTimeAPI';
+        });
+        
+        return true;
+      }
+    } catch (e) {
+      print('WorldTimeAPI error: $e');
+    }
+    return false;
+  }
+
+  Future<bool> _fetchFromTimeAPI() async {
     try {
       final response = await http.get(
         Uri.parse('https://timeapi.io/api/Time/current/zone?timeZone=UTC'),
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200 && mounted) {
         final data = json.decode(response.body);
@@ -106,26 +184,16 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
         _calculateDayOfYear(_atomicTime!);
         _calculateMoonPhase(_atomicTime!);
         
-        setState(() {});
-      } else {
-        throw Exception('Failed to load atomic time');
+        setState(() {
+          _apiSource = 'TimeAPI.io';
+        });
+        
+        return true;
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _errorMessage = 'Using local UTC time';
-          _atomicTime = DateTime.now().toUtc();
-          _calculateDayOfYear(_atomicTime!);
-          _calculateMoonPhase(_atomicTime!);
-        });
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-      }
+      print('TimeAPI error: $e');
     }
+    return false;
   }
 
   void _calculateDayOfYear(DateTime date) {
@@ -171,8 +239,14 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
         elevation: 0,
         actions: [
           IconButton(
-            icon: const Icon(Icons.refresh),
-            onPressed: _fetchAtomicTime,
+            icon: _isRefreshing
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh),
+            onPressed: _isRefreshing ? null : _fetchAtomicTimeWithFallback,
             tooltip: 'Refresh atomic time',
           ),
         ],
@@ -192,7 +266,6 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
           child: _isLoading
               ? const Center(child: CircularProgressIndicator())
               : SingleChildScrollView(
-                  // КЛЮЧЕВОЙ МОМЕНТ: скролл для маленьких экранов
                   physics: const BouncingScrollPhysics(),
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
                   child: Column(
@@ -202,18 +275,38 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                           decoration: BoxDecoration(
-                            color: Colors.red.shade800,
+                            color: Colors.orange.shade800,
                             borderRadius: BorderRadius.circular(12),
                           ),
-                          child: Text(
-                            _errorMessage,
-                            style: const TextStyle(color: Colors.white, fontSize: 12),
-                            textAlign: TextAlign.center,
+                          child: Row(
+                            children: [
+                              const Icon(Icons.warning, color: Colors.white, size: 16),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _errorMessage,
+                                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       const SizedBox(height: 16),
                       
-                      // Атомное время
+                      if (_apiSource.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Text(
+                            'Source: $_apiSource',
+                            style: const TextStyle(
+                              color: Colors.grey,
+                              fontSize: 10,
+                              fontStyle: FontStyle.italic,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      
                       LayoutBuilder(
                         builder: (context, constraints) {
                           return _buildInfoCard(
@@ -227,7 +320,6 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
                       
                       const SizedBox(height: 20),
                       
-                      // Локальное время
                       LayoutBuilder(
                         builder: (context, constraints) {
                           return _buildInfoCard(
@@ -241,10 +333,40 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
                       
                       const SizedBox(height: 20),
                       
-                      // Дополнительная информация
                       _buildAdditionalInfoCard(),
                       
-                      // Небольшой отступ снизу для удобства скролла
+                      const SizedBox(height: 20),
+                      
+                      // Кнопка для ручного обновления с пояснением
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.4),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          children: [
+                            const Text(
+                              '💡 Tip',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.grey,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Atomic time is synchronized via internet. Pull to refresh or tap refresh button.',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Colors.grey,
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                      
                       const SizedBox(height: 20),
                     ],
                   ),
@@ -269,7 +391,7 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
       child: Padding(
         padding: const EdgeInsets.all(20),
         child: Column(
-          mainAxisSize: MainAxisSize.min, // Важно: не занимает лишнего места
+          mainAxisSize: MainAxisSize.min,
           children: [
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -292,7 +414,6 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   FittedBox(
-                    // Автоматически уменьшает шрифт если не влезает
                     fit: BoxFit.scaleDown,
                     child: Text(
                       DateFormat('HH:mm:ss').format(time),
