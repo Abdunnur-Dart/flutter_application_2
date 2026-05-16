@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:intl/intl.dart';
-import 'package:flutter_native_timezone/flutter_native_timezone.dart';
 
 void main() {
   runApp(const MyApp());
@@ -37,7 +36,7 @@ class AtomicTimeHomePage extends StatefulWidget {
 class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
   DateTime? _atomicTime;
   DateTime? _localTime;
-  String _timezone = 'Loading...';
+  String _timezone = 'Detecting...';
   String _dayOfYear = '';
   String _moonPhase = '';
   bool _isLoading = true;
@@ -46,30 +45,10 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
   Timer? _timer;
   bool _isRefreshing = false;
 
-  // Список альтернативных API для атомного времени
-  final List<Map<String, String>> _apis = [
-    {
-      'name': 'WorldTimeAPI',
-      'url': 'http://worldtimeapi.org/api/timezone/Etc/UTC',
-      'parser': 'utc_datetime'
-    },
-    {
-      'name': 'TimeAPI',
-      'url': 'https://timeapi.io/api/Time/current/zone?timeZone=UTC',
-      'parser': 'dateTime'
-    },
-    {
-      'name': 'TimeZoneDB',
-      'url': 'http://api.timezonedb.com/v2.1/get-time-zone?key=YOUR_API_KEY&format=json&by=zone&zone=UTC',
-      'parser': 'formatted',
-      'note': 'Requires API key'
-    }
-  ];
-
   @override
   void initState() {
     super.initState();
-    _loadTimezone();
+    _detectTimezone();
     _fetchAtomicTimeWithFallback();
     _startLocalTimer();
   }
@@ -90,21 +69,32 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
     });
   }
 
-  Future<void> _loadTimezone() async {
-    try {
-      final tz = await FlutterNativeTimezone.getLocalTimezone();
-      if (mounted) {
-        setState(() {
-          _timezone = tz;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _timezone = 'UTC';
-        });
-      }
+  void _detectTimezone() {
+    // Определяем таймзону через смещение UTC
+    final now = DateTime.now();
+    final offset = now.timeZoneOffset;
+    final hours = offset.inHours;
+    final minutes = (offset.inMinutes % 60).abs();
+    
+    String timezoneName = 'UTC${hours >= 0 ? '+' : ''}$hours';
+    if (minutes > 0) {
+      timezoneName += ':$minutes';
     }
+    
+    // Примерные названия для популярных таймзон
+    String fullName = timezoneName;
+    if (hours == 3 && minutes == 0) fullName = 'UTC+3 (Moscow)';
+    else if (hours == 1 && minutes == 0) fullName = 'UTC+1 (Berlin)';
+    else if (hours == -5 && minutes == 0) fullName = 'UTC-5 (New York)';
+    else if (hours == -8 && minutes == 0) fullName = 'UTC-8 (Los Angeles)';
+    else if (hours == 9 && minutes == 0) fullName = 'UTC+9 (Tokyo)';
+    else if (hours == 8 && minutes == 0) fullName = 'UTC+8 (Beijing)';
+    else if (hours == 0 && minutes == 0) fullName = 'UTC (London)';
+    else fullName = 'UTC${hours >= 0 ? '+' : ''}$hours';
+    
+    setState(() {
+      _timezone = fullName;
+    });
   }
 
   Future<void> _fetchAtomicTimeWithFallback() async {
@@ -116,24 +106,23 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
       });
     }
 
-    // Пробуем получить время через WorldTimeAPI (самый надежный)
     bool success = await _fetchFromWorldTimeAPI();
     
     if (!success) {
-      // Пробуем второй API
       success = await _fetchFromTimeAPI();
     }
     
     if (!success) {
-      // Если все API не работают, используем системное время
-      if (mounted) {
-        setState(() {
-          _errorMessage = 'Using system UTC time (offline mode)';
-          _atomicTime = DateTime.now().toUtc();
-          _calculateDayOfYear(_atomicTime!);
-          _calculateMoonPhase(_atomicTime!);
-        });
-      }
+      success = await _fetchFromNTP();
+    }
+    
+    if (!success && mounted) {
+      setState(() {
+        _errorMessage = 'Using system UTC time (offline mode)';
+        _atomicTime = DateTime.now().toUtc();
+        _calculateDayOfYear(_atomicTime!);
+        _calculateMoonPhase(_atomicTime!);
+      });
     }
     
     if (mounted) {
@@ -147,7 +136,8 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
   Future<bool> _fetchFromWorldTimeAPI() async {
     try {
       final response = await http.get(
-        Uri.parse('http://worldtimeapi.org/api/timezone/Etc/UTC'),
+        Uri.parse('https://worldtimeapi.org/api/timezone/Etc/UTC'),
+        headers: {'User-Agent': 'AtomicTimeApp/1.0'},
       ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200 && mounted) {
@@ -160,6 +150,7 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
         
         setState(() {
           _apiSource = 'WorldTimeAPI';
+          _errorMessage = '';
         });
         
         return true;
@@ -186,12 +177,43 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
         
         setState(() {
           _apiSource = 'TimeAPI.io';
+          _errorMessage = '';
         });
         
         return true;
       }
     } catch (e) {
       print('TimeAPI error: $e');
+    }
+    return false;
+  }
+
+  Future<bool> _fetchFromNTP() async {
+    try {
+      // Используем Google NTP сервер как fallback
+      final response = await http.get(
+        Uri.parse('https://google.com'),
+      ).timeout(const Duration(seconds: 5));
+      
+      if (response.statusCode == 200 && mounted) {
+        final dateHeader = response.headers['date'];
+        if (dateHeader != null) {
+          final dateTime = DateTime.parse(dateHeader);
+          _atomicTime = dateTime.toUtc();
+          
+          _calculateDayOfYear(_atomicTime!);
+          _calculateMoonPhase(_atomicTime!);
+          
+          setState(() {
+            _apiSource = 'NTP (Google)';
+            _errorMessage = '';
+          });
+          
+          return true;
+        }
+      }
+    } catch (e) {
+      print('NTP error: $e');
     }
     return false;
   }
@@ -297,10 +319,10 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
                         Padding(
                           padding: const EdgeInsets.only(bottom: 8),
                           child: Text(
-                            'Source: $_apiSource',
+                            '✓ Source: $_apiSource',
                             style: const TextStyle(
-                              color: Colors.grey,
-                              fontSize: 10,
+                              color: Colors.green,
+                              fontSize: 11,
                               fontStyle: FontStyle.italic,
                             ),
                             textAlign: TextAlign.center,
@@ -334,38 +356,6 @@ class _AtomicTimeHomePageState extends State<AtomicTimeHomePage> {
                       const SizedBox(height: 20),
                       
                       _buildAdditionalInfoCard(),
-                      
-                      const SizedBox(height: 20),
-                      
-                      // Кнопка для ручного обновления с пояснением
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.4),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Column(
-                          children: [
-                            const Text(
-                              '💡 Tip',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.grey,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              'Atomic time is synchronized via internet. Pull to refresh or tap refresh button.',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: Colors.grey,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                          ],
-                        ),
-                      ),
                       
                       const SizedBox(height: 20),
                     ],
